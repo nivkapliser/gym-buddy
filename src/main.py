@@ -5,6 +5,7 @@ from exercise_detector import ExerciseDetector
 import cv2
 import mediapipe as mp
 import numpy as np
+from collections import Counter
 
 
 mp_drawing = mp.solutions.drawing_utils
@@ -62,20 +63,18 @@ def run_real_time_detection():
     detector = ExerciseDetector('exercise_model.h5', label_encoder)
 
     cap = cv2.VideoCapture(0)
-    # frame_skip_rate = 3# Skip every 3 frames to speed up the process
-    # frame_counter = 0
+
+    frame_skip_rate = 30 # Skip every 3 frames to speed up the process
+    frame_counter = 0
+    exercise_name_list = [] # test 
+    last_exercise = 'standing' # test
     
     while cap.isOpened():
         ret, frame = cap.read()
         if not ret:
             break
 
-        # frame_counter += 1
-        # if frame_counter % frame_skip_rate != 0:
-        #     cv2.imshow('Exercise Detection', frame)
-        #     if cv2.waitKey(1) & 0xFF == ord('q'):
-        #         break
-        #     continue
+        frame_counter += 1 # test
 
         frame = cv2.flip(frame, 1)
 
@@ -94,16 +93,21 @@ def run_real_time_detection():
         exercise_name, confidence = detector.detect_exercise(frame)
         
         if exercise_name:
+            exercise_name_list.append(exercise_name) # test
+            if frame_counter % frame_skip_rate == 0:
+                counter = Counter(exercise_name_list)
+                last_exercise = counter.most_common(1)[0][0]
+                exercise_name_list = []
+
             cv2.putText(
                 frame,
-                f"{exercise_name} ({confidence:.2f})",
+                f"{last_exercise} ({confidence:.2f})",
                 (10, 80),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 3,
-                (0, 0, 0),
+                (255, 255, 255),
                 4
             )
-            # Draw pose landmarks
             
         cv2.imshow('Exercise Detection', frame)
         
