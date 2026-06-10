@@ -90,7 +90,7 @@ def run_real_time_detection():
                                     mp_drawing.DrawingSpec(color=(102, 102, 255), thickness=3, circle_radius=2),
                                     mp_drawing.DrawingSpec(color=(157, 47, 165), thickness=3, circle_radius=2))
             
-        exercise_name, confidence = detector.detect_exercise(frame)
+        exercise_name, confidence, _ = detector.detect_exercise(frame)
         
         if exercise_name:
             exercise_name_list.append(exercise_name) # test
