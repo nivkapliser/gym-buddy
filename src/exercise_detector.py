@@ -35,7 +35,7 @@ class ExerciseDetector:
             return np.array(landmarks).flatten()
         return None
     
-    def detect_exercise(self, frame: np.array) -> tuple[Optional[str], float]:
+    def detect_exercise(self, frame: np.array) -> tuple[Optional[str], float, Optional[np.ndarray]]:
         """
             Function to detect the exercise being performed by the user
             Args:
@@ -43,6 +43,7 @@ class ExerciseDetector:
             Returns:
                 exercise_name (str): Name of the exercise being performed
                 confidence (float): Confidence of the model
+                landmarks (np.array): Flattened pose landmarks (x,y,z) for the current frame
         """
         landmarks = self.preprocess_frame(frame)
         
@@ -60,6 +61,6 @@ class ExerciseDetector:
                 
                 if confidence > 0.9:  # Confidence threshold
                     exercise_name = self.label_encoder.inverse_transform([exercise_id])[0]
-                    return exercise_name, confidence
+                    return exercise_name, confidence, landmarks
                 
-        return None, 0.0
+        return None, 0.0, landmarks
