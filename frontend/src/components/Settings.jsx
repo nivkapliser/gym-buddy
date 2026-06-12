@@ -1,8 +1,18 @@
 import React, { useState } from 'react';
 import { Volume2, VolumeX, Trash2, Database, ShieldAlert, Sliders, CheckCircle2 } from 'lucide-react';
 
+const readStoredConfidence = () => {
+  const stored = parseInt(localStorage.getItem('gb_min_confidence'), 10);
+  return Number.isFinite(stored) ? Math.min(Math.max(stored, 70), 99) : 90;
+};
+
 export default function Settings({ voiceCoach, setVoiceCoach, onRefreshData }) {
-  const [minConfidence, setMinConfidence] = useState(90);
+  const [minConfidence, setMinConfidence] = useState(readStoredConfidence);
+
+  const handleConfidenceChange = (value) => {
+    setMinConfidence(value);
+    localStorage.setItem('gb_min_confidence', String(value));
+  };
   const [isClearing, setIsClearing] = useState(false);
   const [isSeeding, setIsSeeding] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
@@ -143,13 +153,14 @@ export default function Settings({ voiceCoach, setVoiceCoach, onRefreshData }) {
                 type="range" 
                 min="70" 
                 max="99" 
-                value={minConfidence} 
-                onChange={(e) => setMinConfidence(parseInt(e.target.value))}
-                className="slider-input" 
+                value={minConfidence}
+                onChange={(e) => handleConfidenceChange(parseInt(e.target.value))}
+                className="slider-input"
               />
             </div>
             <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '8px' }}>
               Higher values reduce false-positive detections, but require cleaner posture angles. Default is 90%.
+              Applies to your next workout session.
             </div>
           </div>
         </div>

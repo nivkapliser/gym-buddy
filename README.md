@@ -2,6 +2,34 @@
 
 This project implements real-time exercise recognition using a custom-built machine learning pipeline. The application leverages MediaPipe for pose estimation and TensorFlow for model training, focusing on exercises like squats, push-ups, dips, and pull ups.
 
+## Running the Web App
+
+Pose detection runs **in the browser** (MediaPipe `@mediapipe/tasks-vision`, GPU-accelerated): the skeleton renders locally at full camera FPS, and only lightweight pose landmarks (33×3 floats, ~10/sec) are streamed over WebSocket to the backend, which runs the LSTM exercise classifier and the rep counter.
+
+```bash
+# Backend (FastAPI on port 8085)
+python -m uvicorn src.backend.root:app --port 8085
+
+# Frontend (one-time setup)
+cd frontend
+npm install
+./scripts/fetch-assets.sh   # copies MediaPipe wasm + downloads the pose model (~9 MB)
+
+# Development
+npm run dev                  # Vite dev server, proxies /api, /ws, /squat.mp4 to :8085
+
+# Production
+npm run build                # backend serves frontend/dist automatically
+```
+
+Tune the classifier confidence threshold in the app's Settings tab — it is sent with every WebSocket message and applied live. Rep counts survive backend restarts via automatic reconnect + count reseeding.
+
+### Backend tests
+
+```bash
+python -m pytest tests/
+```
+
 ## Project Structure
 
 * `data_collector.py` – Captures exercise data from webcam or video inputs.

@@ -1,9 +1,24 @@
 import React from 'react';
 import { Play, Flame, Award, Clock, Dumbbell, Trash2, Calendar } from 'lucide-react';
+import { SkeletonPanels, ErrorPanel } from './DataStatePanels';
 
-export default function Dashboard({ stats, history, onStartWorkout, onDeleteSession, formatDuration, formatDate }) {
+export default function Dashboard({ stats, history, onStartWorkout, onDeleteSession, formatDuration, formatDate, dataStatus, onRetry }) {
   const overall = stats?.overall || { total_workouts: 0, total_reps: 0, total_duration: 0, streak: 0 };
   const recentSessions = history || [];
+
+  if (dataStatus !== 'ready') {
+    return (
+      <div>
+        <div className="header-section">
+          <div>
+            <h1>Dashboard</h1>
+            <p className="subtitle">Welcome back! Ready for your workout today?</p>
+          </div>
+        </div>
+        {dataStatus === 'error' ? <ErrorPanel onRetry={onRetry} /> : <SkeletonPanels />}
+      </div>
+    );
+  }
 
   const quickStartExercises = [
     { id: 'squats', name: 'Squats', target: 'Legs & Glutes', color: 'tag-squats' },

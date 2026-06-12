@@ -13,6 +13,10 @@ export default defineConfig({
       '/ws': {
         target: 'ws://localhost:8085',
         ws: true,
+      },
+      '/squat.mp4': {
+        target: 'http://localhost:8085',
+        changeOrigin: true,
       }
     }
   }

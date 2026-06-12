@@ -625,3 +625,71 @@ input:checked + .slider-toggle:before {
   transform: translateX(24px);
   background-color: #060913;
 }
+
+/* ---- Loading skeletons ---- */
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 8px;
+}
+
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent);
+  animation: skeleton-shimmer 1.4s infinite;
+}
+
+@keyframes skeleton-shimmer {
+  100% { transform: translateX(100%); }
+}
+
+.skeleton-text {
+  height: 14px;
+  margin-bottom: 12px;
+}
+
+.skeleton-title {
+  height: 28px;
+  width: 55%;
+  margin-bottom: 12px;
+}
+
+.skeleton-row {
+  height: 44px;
+  margin-bottom: 12px;
+}
+
+/* ---- WebSocket reconnect banner ---- */
+.reconnect-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 18px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffc857;
+  background: rgba(17, 24, 39, 0.92);
+  border: 1px solid rgba(255, 200, 87, 0.35);
+  backdrop-filter: blur(12px);
+  white-space: nowrap;
+}
+
+.reconnect-banner.failed {
+  color: var(--danger);
+  border-color: rgba(239, 68, 68, 0.4);
+}
+
+.btn-inline {
+  padding: 4px 12px;
+  font-size: 12px;
+}
