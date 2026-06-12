@@ -1,45 +1,74 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Camera, Play, Square, Volume2, VolumeX, RefreshCw, AlertCircle, Award, CheckCircle2 } from 'lucide-react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import { Camera, Play, Square, Volume2, VolumeX, RefreshCw, AlertCircle, Award, CheckCircle2, WifiOff } from 'lucide-react';
+import usePoseLandmarker from '../hooks/usePoseLandmarker';
+import useWorkoutSocket from '../hooks/useWorkoutSocket';
+import drawSkeleton from '../utils/drawSkeleton';
 
-export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoiceCoach }) {
+// The LSTM classifier was trained on ~10 fps sequences; the skeleton still
+// draws at full camera FPS, only the WebSocket sends are throttled.
+const SEND_INTERVAL_MS = 100;
+
+const readMinConfidence = () => {
+  const stored = parseInt(localStorage.getItem('gb_min_confidence'), 10);
+  return Number.isFinite(stored) ? Math.min(Math.max(stored, 50), 99) / 100 : 0.9;
+};
+
+const INITIAL_TRACKING = {
+  repCount: 0,
+  phase: 'neutral',
+  feedback: 'Get ready...',
+  exercise: 'None',
+  confidencePct: 0,
+};
+
+export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoiceCoach, onUnsavedChange }) {
   const [selectedExercise, setSelectedExercise] = useState('auto');
   const [cameraMode, setCameraMode] = useState('webcam'); // 'webcam' or 'demo'
   const [isActive, setIsActive] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  
-  // Real-time tracking state
-  const [repCount, setRepCount] = useState(0);
-  const [phase, setPhase] = useState('neutral');
-  const [feedback, setFeedback] = useState('Get ready...');
-  const [currentExercise, setCurrentExercise] = useState('None');
-  const [confidence, setConfidence] = useState(0.0);
-  const [jointAngle, setJointAngle] = useState(0.0);
   const [duration, setDuration] = useState(0);
+  const [saved, setSaved] = useState(true);
+
+  // Consolidated tracking state — only updates when a value actually changes,
+  // so steady-state holds don't re-render the component 10x/sec
+  const [tracking, setTracking] = useState(INITIAL_TRACKING);
+
+  const { status: poseStatus, detectForVideo, retryLoad } = usePoseLandmarker();
 
   // References
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
-  const hiddenCanvasRef = useRef(null);
-  const wsRef = useRef(null);
   const streamRef = useRef(null);
   const timerRef = useRef(null);
-  
-  // Ref values for real-time comparison to avoid state closures in rendering loops
+  const rafRef = useRef(null);
+
+  // Ref values for the rAF loop and message handler (avoid stale closures)
   const activeRef = useRef(false);
   const targetExerciseRef = useRef('auto');
+  const detectedExerciseRef = useRef('None');
+  const minConfidenceRef = useRef(0.9);
+  const repCountRef = useRef(0);
   const lastRepCount = useRef(0);
   const lastFeedback = useRef('');
   const lastSpeakTime = useRef(0);
+  const lastSendTime = useRef(0);
+  const needSeedRef = useRef(false);
+
+  // ROM gauge is updated imperatively (it changes on every message)
+  const gaugeBarRef = useRef(null);
+  const gaugePctRef = useRef(null);
+  const angleTextRef = useRef(null);
+  const lastGaugeRef = useRef({ pct: 0, angle: 0 });
 
   // Speak helper for voice coach
   const speak = (text) => {
     if (!voiceCoach || !('speechSynthesis' in window)) return;
-    
+
     // Throttling speech slightly to prevent overlap
     const now = Date.now();
-    if (now - lastSpeakTime.current < 1500 && isNaN(text)) return; 
-    
+    if (now - lastSpeakTime.current < 1500 && isNaN(text)) return;
+
     window.speechSynthesis.cancel(); // cancel current speaking
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.rate = 1.1;
@@ -60,7 +89,6 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
   // Handle timer
   useEffect(() => {
     if (isActive) {
-      setDuration(0);
       timerRef.current = setInterval(() => {
         setDuration(prev => prev + 1);
       }, 1000);
@@ -72,20 +100,230 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
     };
   }, [isActive]);
 
-  // Clean up on unmount
-  useEffect(() => {
-    return () => {
-      stopSession();
-    };
+  const activeExerciseKey = () => {
+    const target = targetExerciseRef.current;
+    if (target !== 'auto') return target;
+    return detectedExerciseRef.current.toLowerCase().trim();
+  };
+
+  const computeGaugePct = (angle) => {
+    if (!activeRef.current || !angle) return 0;
+    const ex = activeExerciseKey();
+
+    let val;
+    if (ex.includes('squat')) {
+      // Squat angle ranges from ~170 (standing) to ~80 (full deep squat)
+      val = ((170 - angle) / (170 - 90)) * 100;
+    } else if (ex.includes('push-up') || ex.includes('dip')) {
+      // Elbow angle ranges from ~160 (arms extended) to ~75 (deep pushup)
+      val = ((160 - angle) / (160 - 80)) * 100;
+    } else if (ex.includes('pull-up')) {
+      // Elbow angle ranges from ~160 (arms extended/hang) to ~70 (arms bent/pulled)
+      val = ((160 - angle) / (160 - 70)) * 100;
+    } else if (ex.includes('deadlift')) {
+      // Hip angle ranges from ~165 (standing) to ~95 (hinged)
+      val = ((165 - angle) / (165 - 100)) * 100;
+    } else if (ex.includes('pushdown')) {
+      // Triceps pushdown starts bent (~80) and extends fully (~155)
+      val = ((angle - 80) / (155 - 80)) * 100;
+    } else {
+      return 0;
+    }
+    return Math.min(Math.max(val, 0), 100);
+  };
+
+  const updateGauge = (angle) => {
+    const pct = computeGaugePct(angle);
+    lastGaugeRef.current = { pct, angle };
+    if (gaugeBarRef.current) gaugeBarRef.current.style.width = `${pct}%`;
+    if (gaugePctRef.current) gaugePctRef.current.textContent = `${Math.round(pct)}%`;
+    if (angleTextRef.current) angleTextRef.current.textContent = `Joint Angle: ${Math.round(angle)}°`;
+  };
+
+  // Re-renders reset the gauge DOM to its JSX defaults; reapply the last values
+  useLayoutEffect(() => {
+    const { pct, angle } = lastGaugeRef.current;
+    if (gaugeBarRef.current) gaugeBarRef.current.style.width = `${pct}%`;
+    if (gaugePctRef.current) gaugePctRef.current.textContent = `${Math.round(pct)}%`;
+    if (angleTextRef.current) angleTextRef.current.textContent = `Joint Angle: ${Math.round(angle)}°`;
+  });
+
+  const handleSocketMessage = useCallback((event) => {
+    let data;
+    try {
+      data = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+
+    if (data.type === 'status') {
+      if (data.state === 'model_loading') {
+        setTracking(prev => prev.feedback === data.feedback ? prev : {
+          ...prev, exercise: 'Model Initializing', feedback: data.feedback
+        });
+      } else if (data.state === 'model_failed') {
+        setErrorMsg('The AI model failed to initialize on the server.');
+        setTracking(prev => ({ ...prev, exercise: 'Model Offline', feedback: data.feedback }));
+      } else if (data.state === 'error') {
+        console.error('Server error:', data.feedback);
+      }
+      return;
+    }
+
+    if (data.error) {
+      setErrorMsg(data.error);
+      return;
+    }
+    if (data.type !== 'analysis') return;
+
+    detectedExerciseRef.current = data.exercise || 'None';
+    repCountRef.current = data.rep_count;
+
+    // High-frequency value: update the gauge DOM directly, no re-render
+    updateGauge(data.angle);
+
+    // Low-frequency values: bail out of the state update when nothing changed
+    const confidencePct = Math.round((data.confidence || 0) * 100);
+    setTracking(prev => {
+      if (
+        prev.repCount === data.rep_count &&
+        prev.phase === data.phase &&
+        prev.feedback === data.feedback &&
+        prev.exercise === detectedExerciseRef.current &&
+        prev.confidencePct === confidencePct
+      ) return prev;
+      return {
+        repCount: data.rep_count,
+        phase: data.phase,
+        feedback: data.feedback,
+        exercise: detectedExerciseRef.current,
+        confidencePct,
+      };
+    });
+
+    // Audio triggers
+    if (data.rep_count > lastRepCount.current) {
+      lastRepCount.current = data.rep_count;
+      setSaved(false);
+      speak(data.rep_count.toString());
+    } else if (data.feedback && data.feedback !== lastFeedback.current) {
+      // Speak descriptive form instructions
+      if (
+        data.feedback.includes("lower") ||
+        data.feedback.includes("depth") ||
+        data.feedback.includes("Lockout") ||
+        data.feedback.includes("straight") ||
+        data.feedback.includes("extend")
+      ) {
+        lastFeedback.current = data.feedback;
+        speak(data.feedback);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceCoach]);
+
+  const handleConnected = useCallback((isReconnect) => {
+    setIsConnecting(false);
+    setIsActive(true);
+    activeRef.current = true;
+    if (isReconnect) {
+      // Server-side state is fresh on a new connection; reseed the rep count
+      needSeedRef.current = repCountRef.current > 0;
+      setTracking(prev => ({ ...prev, feedback: 'Reconnected — resuming session.' }));
+      speak('Reconnected.');
+    } else {
+      setTracking(prev => ({ ...prev, feedback: 'Server connected. Start moving!' }));
+      speak('Server connected. Let\'s begin.');
+      startPoseLoop();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceCoach]);
+
+  const handleConnectError = useCallback(() => {
+    setErrorMsg('Could not reach the backend server. Is it running?');
+    stopSession();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const { connState, attempt, connect, disconnect, retry, send } = useWorkoutSocket({
+    onMessage: handleSocketMessage,
+    onConnected: handleConnected,
+    onConnectError: handleConnectError,
+  });
+
+  function startPoseLoop() {
+    cancelAnimationFrame(rafRef.current);
+    let lastTs = -1;
+
+    const loop = () => {
+      if (!activeRef.current) return;
+      const video = videoRef.current;
+
+      if (video && video.readyState >= 2 && !video.paused) {
+        // detectForVideo requires strictly increasing timestamps
+        let ts = performance.now();
+        if (ts <= lastTs) ts = lastTs + 0.001;
+        lastTs = ts;
+
+        let result = null;
+        try {
+          result = detectForVideo(video, ts);
+        } catch (err) {
+          console.error('Pose detection error:', err);
+        }
+        const landmarks = result?.landmarks?.[0];
+
+        // Draw the skeleton locally at full FPS — zero round-trip latency
+        const canvas = canvasRef.current;
+        if (canvas) {
+          drawSkeleton(landmarks, canvas.getContext('2d'), canvas.width, canvas.height);
+        }
+
+        // Throttled landmark send to the rep/classification server
+        const now = performance.now();
+        if (landmarks && now - lastSendTime.current >= SEND_INTERVAL_MS) {
+          const payload = {
+            type: 'landmarks',
+            landmarks: landmarks.map(p => [
+              Math.round(p.x * 10000) / 10000,
+              Math.round(p.y * 10000) / 10000,
+              Math.round(p.z * 10000) / 10000,
+            ]),
+            exercise: targetExerciseRef.current,
+            min_confidence: minConfidenceRef.current,
+            reset: false,
+          };
+          if (needSeedRef.current) {
+            const key = activeExerciseKey();
+            if (key && key !== 'auto' && key !== 'none') {
+              payload.seed_counts = { [key]: repCountRef.current };
+            }
+          }
+          if (send(payload)) {
+            lastSendTime.current = now;
+            needSeedRef.current = false;
+          }
+        }
+      }
+      rafRef.current = requestAnimationFrame(loop);
+    };
+
+    rafRef.current = requestAnimationFrame(loop);
+  }
 
   const startSession = async () => {
     setErrorMsg('');
     setIsConnecting(true);
-    setRepCount(0);
+    setTracking(INITIAL_TRACKING);
+    setDuration(0);
+    setSaved(true);
+    repCountRef.current = 0;
     lastRepCount.current = 0;
     lastFeedback.current = '';
-    setFeedback('Connecting to model server...');
+    needSeedRef.current = false;
+    lastSendTime.current = 0;
+    minConfidenceRef.current = readMinConfidence();
+    updateGauge(0);
 
     try {
       // 1. Setup Video Input
@@ -110,84 +348,8 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
         }
       }
 
-      // 2. Setup WebSocket Connection
-      const loc = window.location;
-      const wsProtocol = loc.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsHost = loc.host;
-      const wsUrl = `${wsProtocol}//${wsHost}/ws`;
-      
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        setIsConnecting(false);
-        setIsActive(true);
-        setFeedback('Server connected. Start moving!');
-        speak('Server connected. Let\'s begin.');
-        
-        // Start streaming frames
-        startFrameStream();
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          
-          if (data.error) {
-            setErrorMsg(data.error);
-            return;
-          }
-
-          // Update tracking details
-          setRepCount(data.rep_count);
-          setPhase(data.phase);
-          setFeedback(data.feedback);
-          setCurrentExercise(data.exercise);
-          setConfidence(data.confidence);
-          setJointAngle(data.angle);
-
-          // Audio triggers
-          if (data.rep_count > lastRepCount.current) {
-            lastRepCount.current = data.rep_count;
-            speak(data.rep_count.toString());
-          } else if (data.feedback && data.feedback !== lastFeedback.current) {
-            // Speak descriptive form instructions
-            if (
-              data.feedback.includes("lower") || 
-              data.feedback.includes("depth") || 
-              data.feedback.includes("Lockout") || 
-              data.feedback.includes("straight") ||
-              data.feedback.includes("extend")
-            ) {
-              lastFeedback.current = data.feedback;
-              speak(data.feedback);
-            }
-          }
-
-          // Draw skeleton connection landmarks
-          if (canvasRef.current && videoRef.current) {
-            const ctx = canvasRef.current.getContext('2d');
-            const width = canvasRef.current.width;
-            const height = canvasRef.current.height;
-            drawSkeleton(data.landmarks, ctx, width, height);
-          }
-        } catch (err) {
-          console.error("Failed to parse websocket message", err);
-        }
-      };
-
-      ws.onerror = (err) => {
-        console.error("WebSocket error:", err);
-        setErrorMsg('Connection to backend lost.');
-        stopSession();
-      };
-
-      ws.onclose = () => {
-        setIsConnecting(false);
-        setIsActive(false);
-        console.log("WebSocket closed");
-      };
-
+      // 2. Connect to the rep-counting server (auto-reconnects on drops)
+      connect();
     } catch (err) {
       console.error("Failed to start session:", err);
       setErrorMsg(`Error starting camera: ${err.message}. Please check permissions.`);
@@ -196,13 +358,16 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
     }
   };
 
-  const stopSession = () => {
+  function stopSession() {
+    activeRef.current = false;
     setIsActive(false);
     setIsConnecting(false);
 
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
+    cancelAnimationFrame(rafRef.current);
+    disconnect();
+
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
     }
 
     if (streamRef.current) {
@@ -221,13 +386,41 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
       const ctx = canvasRef.current.getContext('2d');
       ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
     }
-  };
+  }
+
+  // Clean up on unmount
+  useEffect(() => {
+    return () => {
+      stopSession();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Unsaved-session guard: warn before the page unloads, and tell the app
+  // shell so tab switches can be confirmed too
+  const hasUnsavedWork = tracking.repCount > 0 && !saved;
+
+  useEffect(() => {
+    onUnsavedChange?.(hasUnsavedWork);
+    return () => onUnsavedChange?.(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasUnsavedWork]);
+
+  useEffect(() => {
+    if (!hasUnsavedWork) return;
+    const handler = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [hasUnsavedWork]);
 
   const saveSession = async () => {
     stopSession();
-    const finalExercise = selectedExercise === 'auto' ? currentExercise : selectedExercise;
-    
-    if (finalExercise === 'None' || finalExercise === 'Model Offline' || repCount === 0) {
+    const finalExercise = selectedExercise === 'auto' ? tracking.exercise : selectedExercise;
+
+    if (finalExercise === 'None' || finalExercise === 'Model Offline' || tracking.repCount === 0) {
       alert("No repetitions completed or exercise not recognized. Session not saved.");
       return;
     }
@@ -238,14 +431,15 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           exercise: finalExercise,
-          reps: repCount,
+          reps: tracking.repCount,
           duration: duration,
-          confidence: confidence
+          confidence: tracking.confidencePct / 100
         })
       });
       const result = await response.json();
       if (result.status === 'success') {
-        speak(`Workout saved! ${repCount} reps of ${finalExercise} recorded.`);
+        setSaved(true);
+        speak(`Workout saved! ${tracking.repCount} reps of ${finalExercise} recorded.`);
         onWorkoutSaved();
       }
     } catch (err) {
@@ -254,146 +448,13 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
     }
   };
 
-  const startFrameStream = () => {
-    const hiddenCanvas = hiddenCanvasRef.current;
-    if (!hiddenCanvas) return;
-    const ctx = hiddenCanvas.getContext('2d');
-    
-    const sendFrame = () => {
-      if (!activeRef.current || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-      
-      const video = videoRef.current;
-      if (video && video.readyState === video.HAVE_ENOUGH_DATA) {
-        // Draw video frame to hidden canvas
-        ctx.drawImage(video, 0, 0, hiddenCanvas.width, hiddenCanvas.height);
-        
-        // Encode frame to base64 jpeg
-        const frameData = hiddenCanvas.toDataURL('image/jpeg', 0.55);
-        
-        // Construct payload
-        const payload = {
-          frame: frameData,
-          exercise: targetExerciseRef.current,
-          reset: false
-        };
-        
-        wsRef.current.send(jsonStringifySafe(payload));
-      }
-      
-      // Throttle to roughly 10 frames per second to be kind to the TensorFlow model server
-      setTimeout(() => {
-        if (activeRef.current) {
-          requestAnimationFrame(sendFrame);
-        }
-      }, 100);
-    };
-
-    requestAnimationFrame(sendFrame);
-  };
-
-  // Safe JSON utility
-  const jsonStringifySafe = (obj) => {
-    try {
-      return JSON.stringify(obj);
-    } catch (e) {
-      return '';
-    }
-  };
-
-  const drawSkeleton = (landmarks, ctx, width, height) => {
-    ctx.clearRect(0, 0, width, height);
-    if (!landmarks || landmarks.length === 0) return;
-
-    const scaleX = (x) => (1 - x) * width; // Flip x horizontally because the video displays mirrored
-    const scaleY = (y) => y * height;
-
-    const connections = [
-      [11, 12], // shoulders
-      [11, 13], [13, 15], // left arm
-      [12, 14], [14, 16], // right arm
-      [11, 23], [12, 24], [23, 24], // torso
-      [23, 25], [25, 27], // left leg
-      [24, 26], [26, 28]  // right leg
-    ];
-
-    // Connect joints with glowing cyan tubes
-    ctx.strokeStyle = '#00f0ff';
-    ctx.lineWidth = 4;
-    ctx.shadowColor = '#00f0ff';
-    ctx.shadowBlur = 8;
-    ctx.lineCap = 'round';
-
-    connections.forEach(([i1, i2]) => {
-      const p1 = landmarks[i1];
-      const p2 = landmarks[i2];
-      if (p1 && p2) {
-        ctx.beginPath();
-        ctx.moveTo(scaleX(p1[0]), scaleY(p1[1]));
-        ctx.lineTo(scaleX(p2[0]), scaleY(p2[1]));
-        ctx.stroke();
-      }
-    });
-
-    // Draw glowing neon lime nodes at key anatomical locations
-    ctx.fillStyle = '#c3f53c';
-    ctx.shadowColor = '#c3f53c';
-    ctx.shadowBlur = 12;
-
-    const jointsToDraw = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
-    jointsToDraw.forEach((idx) => {
-      const p = landmarks[idx];
-      if (p) {
-        ctx.beginPath();
-        ctx.arc(scaleX(p[0]), scaleY(p[1]), 6, 0, 2 * Math.PI);
-        ctx.fill();
-        
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2;
-        ctx.shadowBlur = 0;
-        ctx.beginPath();
-        ctx.arc(scaleX(p[0]), scaleY(p[1]), 6, 0, 2 * Math.PI);
-        ctx.stroke();
-        ctx.shadowBlur = 12;
-        ctx.shadowColor = '#c3f53c';
-      }
-    });
-    ctx.shadowBlur = 0;
-  };
-
-  // Calculate joint depth gauge percentage
-  const getGaugePercentage = () => {
-    if (!isActive || jointAngle === 0) return 0;
-    const ex = selectedExercise === 'auto' ? currentExercise.toLowerCase() : selectedExercise.toLowerCase();
-    
-    if (ex.includes('squat')) {
-      // Squat angle ranges from ~170 (standing) to ~80 (full deep squat)
-      const val = ((170 - jointAngle) / (170 - 90)) * 100;
-      return Math.min(Math.max(val, 0), 100);
-    } else if (ex.includes('push-up') || ex.includes('dip')) {
-      // Elbow angle ranges from ~160 (arms extended) to ~75 (deep pushup)
-      const val = ((160 - jointAngle) / (160 - 80)) * 100;
-      return Math.min(Math.max(val, 0), 100);
-    } else if (ex.includes('pull-up')) {
-      // Elbow angle ranges from ~160 (arms extended/hang) to ~70 (arms bent/pulled)
-      const val = ((160 - jointAngle) / (160 - 70)) * 100;
-      return Math.min(Math.max(val, 0), 100);
-    } else if (ex.includes('deadlift')) {
-      // Hip angle ranges from ~165 (standing) to ~95 (hinged)
-      const val = ((165 - jointAngle) / (165 - 100)) * 100;
-      return Math.min(Math.max(val, 0), 100);
-    } else if (ex.includes('pushdown')) {
-      // Triceps pushdown starts bent (~80) and extends fully (~155)
-      const val = ((jointAngle - 80) / (155 - 80)) * 100;
-      return Math.min(Math.max(val, 0), 100);
-    }
-    return 0;
-  };
-
   const formatTimer = (sec) => {
     const mins = Math.floor(sec / 60);
     const secs = sec % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
+
+  const { repCount, phase, feedback, exercise: currentExercise, confidencePct } = tracking;
 
   return (
     <div>
@@ -402,9 +463,9 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
           <h1>Workout Session</h1>
           <p className="subtitle">Choose your routine, prepare your camera, and start logging reps!</p>
         </div>
-        
-        <button 
-          className="btn btn-secondary" 
+
+        <button
+          className="btn btn-secondary"
           onClick={() => setVoiceCoach(!voiceCoach)}
           style={{ gap: '8px' }}
         >
@@ -429,9 +490,9 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
               <div>
                 <label className="form-label">Target Exercise</label>
-                <select 
-                  className="form-select" 
-                  value={selectedExercise} 
+                <select
+                  className="form-select"
+                  value={selectedExercise}
                   onChange={(e) => setSelectedExercise(e.target.value)}
                   disabled={isActive}
                 >
@@ -444,12 +505,12 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
                   <option value="triceps-pushdown">Triceps Pushdown</option>
                 </select>
               </div>
-              
+
               <div>
                 <label className="form-label">Video Input Type</label>
-                <select 
-                  className="form-select" 
-                  value={cameraMode} 
+                <select
+                  className="form-select"
+                  value={cameraMode}
                   onChange={(e) => setCameraMode(e.target.value)}
                   disabled={isActive}
                 >
@@ -460,13 +521,13 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
             </div>
 
             {errorMsg && (
-              <div 
-                style={{ 
-                  background: 'rgba(239, 68, 68, 0.15)', 
-                  border: '1px solid rgba(239, 68, 68, 0.3)', 
-                  color: 'var(--danger)', 
-                  padding: '12px', 
-                  borderRadius: '8px', 
+              <div
+                style={{
+                  background: 'rgba(239, 68, 68, 0.15)',
+                  border: '1px solid rgba(239, 68, 68, 0.3)',
+                  color: 'var(--danger)',
+                  padding: '12px',
+                  borderRadius: '8px',
                   marginBottom: '16px',
                   display: 'flex',
                   alignItems: 'center',
@@ -481,47 +542,66 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
 
             {/* Video Container */}
             <div className={`video-container ${isActive && phase === 'warning' ? 'flash-warning' : ''}`}>
-              <video 
+              <video
                 ref={videoRef}
                 className="video-element"
                 playsInline
                 style={{ transform: 'scaleX(-1)' }} // Mirror the video preview
               />
-              <canvas 
-                ref={canvasRef} 
+              <canvas
+                ref={canvasRef}
                 className="overlay-canvas"
                 width={640}
                 height={480}
               />
-              
+
               {/* Overlay elements when not active */}
               {!isActive && !isConnecting && (
-                <div 
-                  style={{ 
-                    position: 'absolute', 
-                    top: 0, left: 0, width: '100%', height: '100%', 
-                    background: 'rgba(6, 9, 19, 0.8)', 
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 0, left: 0, width: '100%', height: '100%',
+                    background: 'rgba(6, 9, 19, 0.8)',
                     display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
                     gap: '16px', zIndex: 20
                   }}
                 >
-                  <Camera size={48} style={{ opacity: 0.5, color: 'var(--accent-primary)' }} />
-                  <p style={{ color: 'var(--text-muted)', fontSize: '15px' }}>
-                    {cameraMode === 'webcam' ? 'Allow webcam access to count repetitions' : 'Test system pipeline with demo squats video'}
-                  </p>
-                  <button className="btn btn-primary" onClick={startSession}>
-                    <Play size={16} fill="#000" />
-                    Start Session
-                  </button>
+                  {poseStatus === 'failed' ? (
+                    <>
+                      <AlertCircle size={48} style={{ opacity: 0.6, color: 'var(--danger)' }} />
+                      <p style={{ color: 'var(--text-muted)', fontSize: '15px' }}>
+                        Failed to load the pose detection model.
+                      </p>
+                      <button className="btn btn-secondary" onClick={retryLoad}>
+                        <RefreshCw size={16} />
+                        Retry Loading Model
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <Camera size={48} style={{ opacity: 0.5, color: 'var(--accent-primary)' }} />
+                      <p style={{ color: 'var(--text-muted)', fontSize: '15px' }}>
+                        {poseStatus === 'loading'
+                          ? 'Loading pose detection model...'
+                          : cameraMode === 'webcam'
+                            ? 'Allow webcam access to count repetitions'
+                            : 'Test system pipeline with demo squats video'}
+                      </p>
+                      <button className="btn btn-primary" onClick={startSession} disabled={poseStatus !== 'ready'}>
+                        <Play size={16} fill="#000" />
+                        {poseStatus === 'loading' ? 'Loading Model...' : 'Start Session'}
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
 
               {isConnecting && (
-                <div 
-                  style={{ 
-                    position: 'absolute', 
-                    top: 0, left: 0, width: '100%', height: '100%', 
-                    background: 'rgba(6, 9, 19, 0.8)', 
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 0, left: 0, width: '100%', height: '100%',
+                    background: 'rgba(6, 9, 19, 0.8)',
                     display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
                     gap: '16px', zIndex: 20
                   }}
@@ -530,15 +610,35 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
                   <p style={{ color: 'var(--accent-primary)', fontWeight: '600' }}>Initializing Pipeline...</p>
                 </div>
               )}
+
+              {/* Reconnect banner: pose tracking keeps running locally */}
+              {isActive && connState === 'reconnecting' && (
+                <div className="reconnect-banner">
+                  <RefreshCw size={16} className="animate-pulse-record" />
+                  <span>Connection lost — reconnecting... (attempt {attempt})</span>
+                </div>
+              )}
+
+              {isActive && connState === 'failed' && (
+                <div className="reconnect-banner failed">
+                  <WifiOff size={16} />
+                  <span>Could not reconnect to the server.</span>
+                  <button className="btn btn-secondary btn-inline" onClick={retry}>
+                    Retry
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Controls */}
-            {isActive && (
+            {(isActive || (repCount > 0 && !saved)) && (
               <div style={{ display: 'flex', gap: '16px', marginTop: '16px' }}>
-                <button className="btn btn-danger" style={{ flex: 1 }} onClick={stopSession}>
-                  <Square size={16} fill="var(--danger)" />
-                  Stop Session
-                </button>
+                {isActive && (
+                  <button className="btn btn-danger" style={{ flex: 1 }} onClick={stopSession}>
+                    <Square size={16} fill="var(--danger)" />
+                    Stop Session
+                  </button>
+                )}
                 <button className="btn btn-primary" style={{ flex: 1 }} onClick={saveSession} disabled={repCount === 0}>
                   <CheckCircle2 size={16} />
                   Save Workout ({repCount} Reps)
@@ -548,13 +648,13 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
           </div>
         </div>
 
-        {/* Right Column: Tracking HUD HUD */}
+        {/* Right Column: Tracking HUD */}
         <div className="hud-panel">
           {/* Big Rep counter */}
           <div className="glass-panel rep-counter-big">
             <div className="rep-number">{repCount}</div>
             <div className="rep-label">Repetitions</div>
-            
+
             {/* Phase tracker */}
             <div style={{ display: 'flex', justifyContent: 'center', gap: '12px', marginTop: '16px' }}>
               <span className={`tag ${phase === 'down' ? 'tag-pushups' : 'tag-squats'}`} style={{ padding: '6px 12px', fontSize: '13px' }}>
@@ -578,14 +678,14 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
           <div className="glass-panel" style={{ padding: '20px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', fontWeight: '700', marginBottom: '8px' }}>
               <span>ROM Depth Gauge</span>
-              <span style={{ color: 'var(--accent-primary)' }}>{Math.round(getGaugePercentage())}%</span>
+              <span style={{ color: 'var(--accent-primary)' }} ref={gaugePctRef}>0%</span>
             </div>
             <div className="gauge-container">
-              <div className="gauge-bar" style={{ width: `${getGaugePercentage()}%` }} />
+              <div className="gauge-bar" ref={gaugeBarRef} style={{ width: '0%' }} />
             </div>
-            
+
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: 'var(--text-muted)', marginTop: '8px' }}>
-              <span>Joint Angle: {Math.round(jointAngle)}°</span>
+              <span ref={angleTextRef}>Joint Angle: 0°</span>
               <span>Target ROM: 90°</span>
             </div>
           </div>
@@ -596,24 +696,24 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
               <Award size={18} color="var(--accent-primary)" />
               Model Classification
             </h3>
-            
+
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '14px' }}>
               <span style={{ color: 'var(--text-muted)' }}>Detected Exercise:</span>
               <span style={{ fontWeight: '700', color: 'var(--accent-secondary)' }}>{currentExercise}</span>
             </div>
-            
+
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
               <span style={{ color: 'var(--text-muted)' }}>Prediction Confidence:</span>
-              <span style={{ fontWeight: '700' }}>{Math.round(confidence * 100)}%</span>
+              <span style={{ fontWeight: '700' }}>{confidencePct}%</span>
             </div>
 
             {selectedExercise !== 'auto' && (
-              <div 
-                style={{ 
-                  marginTop: '12px', 
-                  fontSize: '12px', 
-                  color: 'var(--accent-primary)', 
-                  borderTop: '1px solid var(--panel-border)', 
+              <div
+                style={{
+                  marginTop: '12px',
+                  fontSize: '12px',
+                  color: 'var(--accent-primary)',
+                  borderTop: '1px solid var(--panel-border)',
                   paddingTop: '8px',
                   textAlign: 'center'
                 }}
@@ -624,9 +724,6 @@ export default function Workout({ exercises, onWorkoutSaved, voiceCoach, setVoic
           </div>
         </div>
       </div>
-
-      {/* Hidden elements for capturing frames */}
-      <canvas ref={hiddenCanvasRef} width={320} height={240} style={{ display: 'none' }} />
     </div>
   );
 }

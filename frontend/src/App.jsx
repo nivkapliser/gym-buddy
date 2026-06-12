@@ -11,31 +11,41 @@ export default function App() {
   const [history, setHistory] = useState([]);
   const [exercises, setExercises] = useState([]);
   const [voiceCoach, setVoiceCoach] = useState(true);
+  const [dataStatus, setDataStatus] = useState('loading'); // 'loading' | 'ready' | 'error'
+  const [workoutUnsaved, setWorkoutUnsaved] = useState(false);
 
   const fetchData = async () => {
+    setDataStatus(prev => (prev === 'ready' ? prev : 'loading'));
     try {
-      // Fetch stats
-      const statsRes = await fetch('/api/stats');
-      const statsData = await statsRes.json();
-      setStats(statsData);
-
-      // Fetch history
-      const historyRes = await fetch('/api/history');
-      const historyData = await historyRes.json();
-      setHistory(historyData);
-
-      // Fetch exercises list
-      const exercisesRes = await fetch('/api/exercises');
-      const exercisesData = await exercisesRes.json();
-      setExercises(exercisesData);
+      const [statsRes, historyRes, exercisesRes] = await Promise.all([
+        fetch('/api/stats'),
+        fetch('/api/history'),
+        fetch('/api/exercises'),
+      ]);
+      if (!statsRes.ok || !historyRes.ok || !exercisesRes.ok) {
+        throw new Error('One or more API requests failed');
+      }
+      setStats(await statsRes.json());
+      setHistory(await historyRes.json());
+      setExercises(await exercisesRes.json());
+      setDataStatus('ready');
     } catch (err) {
       console.error("Error fetching dashboard data:", err);
+      setDataStatus('error');
     }
   };
 
   useEffect(() => {
     fetchData();
   }, []);
+
+  // Confirm before navigating away from a workout with unsaved reps
+  const navigateTo = (tab) => {
+    if (tab !== activeTab && activeTab === 'workout' && workoutUnsaved) {
+      if (!confirm('You have unsaved reps in this workout session. Leave without saving?')) return;
+    }
+    setActiveTab(tab);
+  };
 
   const handleDeleteSession = async (id) => {
     try {
@@ -88,7 +98,7 @@ export default function App() {
           <ul className="nav-menu">
             <li 
               className={`nav-item ${activeTab === 'dashboard' ? 'active' : ''}`}
-              onClick={() => setActiveTab('dashboard')}
+              onClick={() => navigateTo('dashboard')}
             >
               <LayoutDashboard size={20} />
               <span>Dashboard</span>
@@ -96,7 +106,7 @@ export default function App() {
             
             <li 
               className={`nav-item ${activeTab === 'workout' ? 'active' : ''}`}
-              onClick={() => setActiveTab('workout')}
+              onClick={() => navigateTo('workout')}
             >
               <Dumbbell size={20} />
               <span>Workout</span>
@@ -104,7 +114,7 @@ export default function App() {
             
             <li 
               className={`nav-item ${activeTab === 'stats' ? 'active' : ''}`}
-              onClick={() => setActiveTab('stats')}
+              onClick={() => navigateTo('stats')}
             >
               <BarChart3 size={20} />
               <span>Analytics</span>
@@ -112,7 +122,7 @@ export default function App() {
             
             <li 
               className={`nav-item ${activeTab === 'settings' ? 'active' : ''}`}
-              onClick={() => setActiveTab('settings')}
+              onClick={() => navigateTo('settings')}
             >
               <SettingsIcon size={20} />
               <span>Settings</span>
@@ -128,31 +138,36 @@ export default function App() {
       {/* Main Panel Viewport */}
       <main className="main-content">
         {activeTab === 'dashboard' && (
-          <Dashboard 
-            stats={stats} 
-            history={history} 
+          <Dashboard
+            stats={stats}
+            history={history}
             onStartWorkout={handleStartWorkout}
             onDeleteSession={handleDeleteSession}
             formatDuration={formatDuration}
             formatDate={formatDate}
+            dataStatus={dataStatus}
+            onRetry={fetchData}
           />
         )}
-        
+
         {activeTab === 'workout' && (
-          <Workout 
+          <Workout
             exercises={exercises}
             onWorkoutSaved={fetchData}
             voiceCoach={voiceCoach}
             setVoiceCoach={setVoiceCoach}
+            onUnsavedChange={setWorkoutUnsaved}
           />
         )}
-        
+
         {activeTab === 'stats' && (
-          <Stats 
-            stats={stats} 
-            history={history} 
+          <Stats
+            stats={stats}
+            history={history}
             formatDuration={formatDuration}
             formatDate={formatDate}
+            dataStatus={dataStatus}
+            onRetry={fetchData}
           />
         )}
         

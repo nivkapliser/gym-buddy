@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# MediaPipe assets fetched by scripts/fetch-assets.sh
+public/mediapipe/wasm/
+public/models/*.task

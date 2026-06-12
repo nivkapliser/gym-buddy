@@ -1,1 +1,4 @@
 src/archive/processed_test_data.csv
+__pycache__/
+*.pyc
+gym_buddy.db

@@ -1,10 +1,25 @@
 import React from 'react';
 import { TrendingUp, BarChart2, Calendar, Dumbbell, Award, Clock } from 'lucide-react';
+import { SkeletonPanels, ErrorPanel } from './DataStatePanels';
 
-export default function Stats({ stats, history, formatDuration, formatDate }) {
+export default function Stats({ stats, history, formatDuration, formatDate, dataStatus, onRetry }) {
   const breakdown = stats?.breakdown || [];
   const daily = stats?.daily || [];
   const overall = stats?.overall || { total_workouts: 0, total_reps: 0, total_duration: 0, unique_days: 0 };
+
+  if (dataStatus !== 'ready') {
+    return (
+      <div>
+        <div className="header-section">
+          <div>
+            <h1>Analytics & Stats</h1>
+            <p className="subtitle">Track your long-term progression, repetition logs, and volume metrics.</p>
+          </div>
+        </div>
+        {dataStatus === 'error' ? <ErrorPanel onRetry={onRetry} /> : <SkeletonPanels />}
+      </div>
+    );
+  }
 
   // Generate SVG Line Chart for last 7 days reps
   const renderLineChart = () => {

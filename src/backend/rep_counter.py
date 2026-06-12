@@ -79,6 +79,17 @@ class ExerciseRepCounter:
             self.phases[ex] = 'neutral'
             self.depths[ex] = False
 
+    def seed(self, counts: Dict[str, int]):
+        """Seed rep counts, e.g. to restore a session after a reconnect."""
+        for ex, value in counts.items():
+            key = str(ex).lower().strip()
+            if key not in self.counts:
+                continue
+            try:
+                self.counts[key] = max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+
     def process_landmarks(self, landmarks_flat: np.ndarray, detected_exercise: str) -> Tuple[int, str, str, float]:
         """
         Process the flat landmarks array (len 99) and the detected exercise name.
